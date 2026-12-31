@@ -13,10 +13,8 @@ dependencies = []
 [project.optional-dependencies]
 serial = ["pyserial>=3.5"]
 lerobot = ["lerobot>=0.7,<0.8", "pyserial>=3.5"]
-dev = ["pytest>=8", "ruff>=0.6"]
-
-[project.scripts]
-openarm-wheeltec-teleop = "lerobot_robot_openarm_wheeltec.keyboard_teleop:main"
+teleop = ["pyyaml>=6.0", "pyserial>=3.5"]
+dev = ["pytest>=8", "pyyaml>=6.0", "ruff>=0.6"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

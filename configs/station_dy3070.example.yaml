@@ -1,5 +1,6 @@
-# Reference station configuration for host dy3070 (dual-arm OpenArm + WHEELTEC C50C 3-wheel omni).
-# Offline documentation / template only — do not run live motion without safety commissioning.
+# Station configuration for host dy3070 (bimanual OpenArm + WHEELTEC C50C 3-wheel omni).
+# Required by scripts/keyboard_teleop.py (--config configs/station_dy3070.example.yaml).
+# For private local tweaks, copy to configs/station_dy3070.local.yaml (gitignored).
 
 robot:
   type: openarm_wheeltec
@@ -7,11 +8,12 @@ robot:
   enable_arms: true
   enable_base: true
   simulate: false
+  arms_read_only: false
 
-  # On dy3070 (verified via ~/projects/API_openarm/cell.json and ~/qijing-openarm/arm_config.json):
+  # Verified on dy3070 (~/projects/API_openarm/cell.json & ~/qijing-openarm/arm_config.json):
   #   left gripper raw angle:  +0.64 deg (closed) -> +45.93 deg (open 140 mm)
   #   right gripper raw angle: -0.01 deg (closed) -> -45.91 deg (open 140 mm)
-  # Enabling invert_left_gripper normalizes left_gripper.pos to match right_gripper.pos (-65..0 deg).
+  # Setting invert_left_gripper=true normalizes left_gripper.pos to match right (-65..0 deg).
   invert_left_gripper: true
 
   left_arm_config:
@@ -20,6 +22,10 @@ robot:
     can_interface: socketcan
     use_can_fd: false
     can_bitrate: 1000000
+    max_relative_target: 5.0
+    # Softer dy3070 shoulder gains verified from ~/qijing-openarm/arm_config.json.
+    position_kp: [30.0, 30.0, 240.0, 240.0, 24.0, 31.0, 25.0, 25.0]
+    position_kd: [1.5, 1.5, 3.0, 3.0, 0.3, 0.3, 0.3, 0.3]
 
   right_arm_config:
     port: can1
@@ -27,6 +33,9 @@ robot:
     can_interface: socketcan
     use_can_fd: false
     can_bitrate: 1000000
+    max_relative_target: 5.0
+    position_kp: [30.0, 30.0, 240.0, 240.0, 24.0, 31.0, 25.0, 25.0]
+    position_kd: [1.5, 1.5, 3.0, 3.0, 0.3, 0.3, 0.3, 0.3]
 
   base_config:
     port: /dev/serial/by-id/usb-WCH.CN_USB_Single_Serial_0002-if00
@@ -39,8 +48,15 @@ robot:
     tx_rate_hz: 20.0
     stale_telemetry_timeout_s: 0.35
     # Minimal base observation by default: only x.vel, y.vel, theta.vel.
-    # Toggle include_detailed_obs (or individual flags) when IMU / battery / odom are needed.
     include_detailed_obs: false
     include_imu: false
     include_status: false
     include_odom: false
+
+teleop:
+  linear_speed_ms: 0.10
+  angular_speed_rads: 0.25
+  arm_step_deg: 2.0
+  gripper_step_deg: 5.0
+  key_hold_s: 0.22
+  hz: 20.0

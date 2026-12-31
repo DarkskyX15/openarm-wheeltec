@@ -18,25 +18,25 @@
 2. 上电前保持**急停按下或使能开关关闭**，以跳过出厂固件开机 10–12 秒的 `0.2 m/s` 自动前进自检。
 3. 落地移动前强烈建议将底盘固件 `SecurityLevel` 改为 `0` 并重烧，作为上位机异常断电时的下位机硬件兜底。
 
-## 键盘遥控
+## 键盘遥控（包外测试脚本）
 
-安装包后可直接运行内置命令 `openarm-wheeltec-teleop`（默认仅控制底盘、保守速度上限与 250 ms 本地看门狗；SSH 终端自动使用短脉冲点动防止卡键）：
+交互式键盘测试脚本放在包外 `scripts/keyboard_teleop.py`，保持 `src/lerobot_robot_openarm_wheeltec/` 为纯粹的 LeRobot 插件库，并**强制要求通过 `--config <工位配置.yaml>` 指定硬件参数**（端口、限速、增益、左夹爪反向等统一从配置读取，未知键或越界直接 fail-closed 报错）：
 
 ```bash
-# 1. 离线仿真试跑（不连接真机）
-openarm-wheeltec-teleop --simulate
+# 1. 离线仿真试跑（不连接真机，使用同一份工位配置）
+python scripts/keyboard_teleop.py --config configs/station_dy3070.example.yaml --simulate
 
-# 2. 真机急停只读检查（0 字节下发）
-openarm-wheeltec-teleop --read-only --detailed-obs
+# 2. 真机底盘急停只读检查（0 字节下发）
+python scripts/keyboard_teleop.py --config configs/station_dy3070.example.yaml --base-only --read-only --detailed-obs
 
-# 3. 架空低速底盘遥控（先架空三轮，开机 13 秒后再松开急停）
-openarm-wheeltec-teleop --linear-speed 0.10 --angular-speed 0.25
+# 3. 架空低速纯底盘遥控（先架空三轮，开机 13 秒后再松开急停）
+python scripts/keyboard_teleop.py --config configs/station_dy3070.example.yaml --base-only
 
-# 4. 底盘 + 双臂联合键盘测试（启动时先同步当前关节角防跳变，默认单步 2°、max_relative_target=5°）
-openarm-wheeltec-teleop --with-arms --invert-left-gripper --soft-gains --linear-speed 0.10 --angular-speed 0.25
+# 4. 仅双臂键盘测试（启动时先同步当前关节角防跳变）
+python scripts/keyboard_teleop.py --config configs/station_dy3070.example.yaml --arms-only
 
-# 5. 仅双臂键盘测试（不连底盘）
-openarm-wheeltec-teleop --arms-only --invert-left-gripper --soft-gains
+# 5. 底盘 + 双臂联合键盘测试
+python scripts/keyboard_teleop.py --config configs/station_dy3070.example.yaml
 ```
 
 ## 离线测试

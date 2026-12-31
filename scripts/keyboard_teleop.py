@@ -1,19 +1,9 @@
-"""Safe keyboard teleoperation CLI for WHEELTEC C50C omni base and bimanual OpenArm.
+#!/usr/bin/env python3
+"""External config-driven keyboard teleop test script for OpenArm + WHEELTEC C50C.
 
-Design priorities:
-- Safe by default: controls ONLY the mobile base unless ``--with-arms``,
-  ``--arms-only``, or ``--arms-read-only`` is explicitly passed; conservative
-  limits (0.15 m/s linear, 0.30 rad/s angular, 2.0 deg arm step, 5.0 deg
-  ``max_relative_target``); ``--read-only`` emits zero motion commands;
-  ``--simulate`` runs fully offline.
-- Sync-on-enable for arms: initializes arm targets from current measured joint
-  angles right after connect so enabling teleop never jumps to 0 deg.
-- Never relies on fragile key-release events over SSH: in terminal (``termios``)
-  mode, base motion keys activate a short bounded deadman pulse (default 0.22 s)
-  that automatically decays back to ``(0, 0, 0)``. Desktop ``pynput`` mode is
-  supported via ``--input=pynput`` (or ``--input=auto`` when ``DISPLAY`` is set).
-- Pressing ``Space`` immediately stops the base (reporting ``StopReceipt``) and
-  re-syncs arm targets to current measured angles.
+Lives outside ``src/lerobot_robot_openarm_wheeltec/`` so the installable LeRobot
+plugin stays pure and hardware/station parameters are never silently defaulted
+inside a test script. Requires an explicit ``--config <station.yaml>`` file.
 """
 
 from __future__ import annotations
@@ -26,19 +16,28 @@ import termios
 import threading
 import time
 import tty
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
+from pathlib import Path
 from typing import Any
 
-from .arms import (
+import yaml
+
+# Allow direct execution from repository root even before editable install.
+_REPO_SRC = Path(__file__).resolve().parents[1] / "src"
+if _REPO_SRC.is_dir() and str(_REPO_SRC) not in sys.path:
+    sys.path.insert(0, str(_REPO_SRC))
+
+from lerobot_robot_openarm_wheeltec.arms import (  # noqa: E402
     OPENARM_MOTOR_NAMES,
-    STATION_DY3070_POSITION_KD,
-    STATION_DY3070_POSITION_KP,
     BiOpenArmAdapter,
     OpenArmArmConfig,
     default_joint_limits_for_side,
 )
-from .base import StopReceipt, WheeltecBaseConfig, WheeltecOmniBase
-from .protocol import DEFAULT_BAUDRATE
+from lerobot_robot_openarm_wheeltec.base import (  # noqa: E402
+    StopReceipt,
+    WheeltecBaseConfig,
+    WheeltecOmniBase,
+)
 
 HELP_BANNER = """\
 Base Controls:
@@ -47,7 +46,7 @@ Base Controls:
   Q / E   : rotate CCW / CW     (+/- theta.vel)
   [ / ]   : decrease / increase base speed scale (20% .. 100%)
 
-Bimanual Arm Controls (active with --with-arms or --arms-only):
+Bimanual Arm Controls (active when enable_arms=true and arms_read_only=false):
   L / R   : select LEFT / RIGHT arm (Tab also toggles arm)
   1 .. 7  : select joint_1 .. joint_7 on active arm
   8 / G   : select gripper on active arm
@@ -60,13 +59,195 @@ Global:
   P / Esc : stop and quit (Ctrl+C also stops cleanly)
 """
 
+_ALLOWED_TOP_KEYS = {"robot", "teleop"}
+_ALLOWED_ROBOT_KEYS = {
+    "type",
+    "id",
+    "enable_arms",
+    "enable_base",
+    "simulate",
+    "arms_read_only",
+    "invert_left_gripper",
+    "left_arm_config",
+    "right_arm_config",
+    "base_config",
+}
+_ALLOWED_ARM_KEYS = {f.name for f in fields(OpenArmArmConfig)} - {"cameras"}
+_ALLOWED_BASE_KEYS = {f.name for f in fields(WheeltecBaseConfig)}
+_ALLOWED_TELEOP_KEYS = {
+    "linear_speed_ms",
+    "angular_speed_rads",
+    "arm_step_deg",
+    "gripper_step_deg",
+    "key_hold_s",
+    "hz",
+}
+
+
+@dataclass(frozen=True)
+class TeleopSettings:
+    """Keyboard teleop pacing and increment settings loaded from YAML."""
+
+    linear_speed_ms: float = 0.10
+    angular_speed_rads: float = 0.25
+    arm_step_deg: float = 2.0
+    gripper_step_deg: float = 5.0
+    key_hold_s: float = 0.22
+    hz: float = 20.0
+
+    def __post_init__(self) -> None:
+        for name in (
+            "linear_speed_ms",
+            "angular_speed_rads",
+            "arm_step_deg",
+            "gripper_step_deg",
+            "key_hold_s",
+            "hz",
+        ):
+            if getattr(self, name) <= 0.0:
+                raise ValueError(f"teleop.{name} must be strictly positive")
+
+
+@dataclass(frozen=True)
+class LoadedStationConfig:
+    """Validated station configuration parsed strictly from a YAML config file."""
+
+    robot_id: str | None
+    enable_arms: bool
+    enable_base: bool
+    simulate: bool
+    arms_read_only: bool
+    invert_left_gripper: bool
+    left_arm_config: OpenArmArmConfig
+    right_arm_config: OpenArmArmConfig
+    base_config: WheeltecBaseConfig
+    teleop: TeleopSettings
+
+
+def _require_mapping(obj: Any, label: str) -> dict[str, Any]:
+    if not isinstance(obj, dict):
+        raise ValueError(f"Config section '{label}' must be a YAML mapping")
+    return obj
+
+
+def _reject_unknown_keys(mapping: dict[str, Any], allowed: set[str], label: str) -> None:
+    unknown = sorted(set(mapping) - allowed)
+    if unknown:
+        raise ValueError(f"Unknown key(s) in '{label}': {unknown}")
+
+
+def _parse_arm_config(raw: Any, label: str) -> OpenArmArmConfig:
+    data = _require_mapping(raw, label)
+    _reject_unknown_keys(data, _ALLOWED_ARM_KEYS, label)
+    if "port" not in data:
+        raise ValueError(f"Missing required key '{label}.port'")
+    kwargs = dict(data)
+    if "joint_limits" in kwargs and kwargs["joint_limits"] is not None:
+        kwargs["joint_limits"] = {
+            str(k): (float(v[0]), float(v[1])) for k, v in kwargs["joint_limits"].items()
+        }
+    return OpenArmArmConfig(**kwargs)
+
+
+def _parse_base_config(raw: Any) -> WheeltecBaseConfig:
+    data = _require_mapping(raw, "robot.base_config")
+    _reject_unknown_keys(data, _ALLOWED_BASE_KEYS, "robot.base_config")
+    if "port" not in data:
+        raise ValueError("Missing required key 'robot.base_config.port'")
+    return WheeltecBaseConfig(**data)
+
+
+def load_station_config(config_path: str | Path) -> LoadedStationConfig:
+    """Load and strictly validate a station YAML config file (fail-closed on unknown keys)."""
+    path = Path(config_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Station config file not found: {path}")
+
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    top = _require_mapping(raw, "root")
+    _reject_unknown_keys(top, _ALLOWED_TOP_KEYS, "root")
+    if "robot" not in top:
+        raise ValueError("Missing required top-level 'robot' section in config")
+
+    robot = _require_mapping(top["robot"], "robot")
+    _reject_unknown_keys(robot, _ALLOWED_ROBOT_KEYS, "robot")
+
+    robot_type = robot.get("type")
+    if robot_type != "openarm_wheeltec":
+        raise ValueError(f"Expected robot.type='openarm_wheeltec', got {robot_type!r}")
+
+    enable_arms = bool(robot.get("enable_arms", True))
+    enable_base = bool(robot.get("enable_base", True))
+    if not enable_arms and not enable_base:
+        raise ValueError("At least one of robot.enable_arms or robot.enable_base must be true")
+
+    if enable_arms:
+        if "left_arm_config" not in robot or "right_arm_config" not in robot:
+            raise ValueError(
+                "robot.left_arm_config and robot.right_arm_config are required when enable_arms=true"
+            )
+        left_arm_cfg = _parse_arm_config(robot["left_arm_config"], "robot.left_arm_config")
+        right_arm_cfg = _parse_arm_config(robot["right_arm_config"], "robot.right_arm_config")
+    else:
+        left_arm_cfg = (
+            _parse_arm_config(robot["left_arm_config"], "robot.left_arm_config")
+            if "left_arm_config" in robot
+            else OpenArmArmConfig(port="can0", side="left", use_can_fd=False)
+        )
+        right_arm_cfg = (
+            _parse_arm_config(robot["right_arm_config"], "robot.right_arm_config")
+            if "right_arm_config" in robot
+            else OpenArmArmConfig(port="can1", side="right", use_can_fd=False)
+        )
+
+    if enable_base:
+        if "base_config" not in robot:
+            raise ValueError("robot.base_config is required when enable_base=true")
+        base_cfg = _parse_base_config(robot["base_config"])
+    else:
+        base_cfg = (
+            _parse_base_config(robot["base_config"])
+            if "base_config" in robot
+            else WheeltecBaseConfig()
+        )
+
+    teleop_raw = top.get("teleop", {})
+    teleop_map = _require_mapping(teleop_raw, "teleop")
+    _reject_unknown_keys(teleop_map, _ALLOWED_TELEOP_KEYS, "teleop")
+    teleop = TeleopSettings(**teleop_map)
+
+    if enable_base:
+        if teleop.linear_speed_ms > min(base_cfg.max_vx_ms, base_cfg.max_vy_ms):
+            raise ValueError(
+                f"teleop.linear_speed_ms ({teleop.linear_speed_ms}) exceeds "
+                f"base_config limits (max_vx_ms={base_cfg.max_vx_ms}, max_vy_ms={base_cfg.max_vy_ms})"
+            )
+        if teleop.angular_speed_rads > base_cfg.max_vz_rads:
+            raise ValueError(
+                f"teleop.angular_speed_rads ({teleop.angular_speed_rads}) exceeds "
+                f"base_config.max_vz_rads ({base_cfg.max_vz_rads})"
+            )
+
+    return LoadedStationConfig(
+        robot_id=robot.get("id"),
+        enable_arms=enable_arms,
+        enable_base=enable_base,
+        simulate=bool(robot.get("simulate", False)),
+        arms_read_only=bool(robot.get("arms_read_only", False)),
+        invert_left_gripper=bool(robot.get("invert_left_gripper", False)),
+        left_arm_config=left_arm_cfg,
+        right_arm_config=right_arm_cfg,
+        base_config=base_cfg,
+        teleop=teleop,
+    )
+
 
 @dataclass
 class KeyVelocityMapper:
     """Maps active keys to bounded ``(x.vel, y.vel, theta.vel)`` commands."""
 
-    linear_speed_ms: float = 0.15
-    angular_speed_rads: float = 0.30
+    linear_speed_ms: float = 0.10
+    angular_speed_rads: float = 0.25
     speed_scale: float = 1.0
     min_scale: float = 0.2
     max_scale: float = 1.0
@@ -160,11 +341,7 @@ class KeyVelocityMapper:
 
 
 class ArmKeyboardController:
-    """Incremental joint-space keyboard controller for bimanual OpenArm follower arms.
-
-    Maintains canonical target positions (degrees) initialized from measured
-    observations (sync-on-enable) and clamped to per-side canonical joint limits.
-    """
+    """Incremental joint-space keyboard controller for bimanual OpenArm follower arms."""
 
     def __init__(
         self,
@@ -208,7 +385,6 @@ class ArmKeyboardController:
         return updated
 
     def handle_key(self, key: str) -> str | None:
-        """Handle an arm selection or nudge key. Returns event label or ``None``."""
         k = key.lower()
         if k == "l":
             self.active_side = "left"
@@ -234,7 +410,6 @@ class ArmKeyboardController:
             self._nudge(self.active_side, self.active_motor, -step)
             return "arm_move"
         if k == "o":
-            # Canonical OpenArm gripper convention: negative opens (-65..0 deg).
             self._nudge(self.active_side, "gripper", -self.gripper_step_deg)
             return "arm_move"
         if k == "u":
@@ -310,66 +485,44 @@ def _select_input_backend(requested: str) -> str:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="openarm-wheeltec-teleop",
-        description="Safe keyboard teleoperation for WHEELTEC C50C omni chassis and bimanual OpenArm.",
+        prog="scripts/keyboard_teleop.py",
+        description="Config-driven keyboard teleop test script for OpenArm + WHEELTEC C50C.",
     )
     parser.add_argument(
-        "--port",
-        default="/dev/serial/by-id/usb-WCH.CN_USB_Single_Serial_0002-if00",
-        help="WHEELTEC C50C UART3 serial device path.",
+        "--config",
+        required=True,
+        help="Path to station YAML config file (required, e.g. configs/station_dy3070.example.yaml).",
     )
-    parser.add_argument("--baudrate", type=int, default=DEFAULT_BAUDRATE)
     parser.add_argument(
         "--simulate",
         action="store_true",
-        help="Run against offline simulators (FakeWheeltecC50C + SimulatedOpenArmFollower).",
+        help="Override robot.simulate=true for offline simulation using the station config.",
     )
     parser.add_argument(
         "--read-only",
         action="store_true",
-        help="Passive telemetry viewer only (zero motion commands to base or arms).",
+        help="Override both base and arms to read-only passive observation mode.",
+    )
+    subset = parser.add_mutually_exclusive_group()
+    subset.add_argument(
+        "--base-only",
+        action="store_true",
+        help="Override enable_arms=false, enable_base=true.",
+    )
+    subset.add_argument(
+        "--arms-only",
+        action="store_true",
+        help="Override enable_base=false, enable_arms=true.",
+    )
+    subset.add_argument(
+        "--arms-read-only",
+        action="store_true",
+        help="Override arms_read_only=true while keeping base per config.",
     )
     parser.add_argument(
-        "--linear-speed",
-        type=float,
-        default=0.15,
-        help="Base linear speed at 100%% scale in m/s (default: 0.15).",
-    )
-    parser.add_argument(
-        "--angular-speed",
-        type=float,
-        default=0.30,
-        help="Base angular speed at 100%% scale in rad/s (default: 0.30).",
-    )
-    parser.add_argument(
-        "--max-linear",
-        type=float,
-        default=0.30,
-        help="Hard fail-closed linear velocity ceiling in m/s (default: 0.30).",
-    )
-    parser.add_argument(
-        "--max-angular",
-        type=float,
-        default=0.50,
-        help="Hard fail-closed angular velocity ceiling in rad/s (default: 0.50).",
-    )
-    parser.add_argument(
-        "--watchdog-timeout",
-        type=float,
-        default=0.25,
-        help="Host watchdog timeout in seconds (default: 0.25).",
-    )
-    parser.add_argument(
-        "--key-hold",
-        type=float,
-        default=0.22,
-        help="Terminal pulse hold duration per base keypress in seconds (default: 0.22).",
-    )
-    parser.add_argument(
-        "--hz",
-        type=float,
-        default=20.0,
-        help="Control and HUD refresh loop rate in Hz (default: 20).",
+        "--detailed-obs",
+        action="store_true",
+        help="Include IMU and host-integrated odometry in the live HUD.",
     )
     parser.add_argument(
         "--input",
@@ -378,64 +531,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Keyboard input backend (default: auto; uses terminal over SSH).",
     )
     parser.add_argument(
-        "--detailed-obs",
-        action="store_true",
-        help="Include IMU and host-integrated odometry in base status output.",
-    )
-
-    arm_mode = parser.add_mutually_exclusive_group()
-    arm_mode.add_argument(
-        "--with-arms",
-        action="store_true",
-        help="Enable BOTH mobile base and writable bimanual OpenArm keyboard control.",
-    )
-    arm_mode.add_argument(
-        "--arms-only",
-        action="store_true",
-        help="Disable mobile base and test ONLY bimanual OpenArm keyboard control.",
-    )
-    arm_mode.add_argument(
-        "--arms-read-only",
-        action="store_true",
-        help="Connect bimanual OpenArm arms in read-only observation mode alongside the base.",
-    )
-
-    parser.add_argument("--robot-id", default="my_bimanual_follower", help="LeRobot calibration ID.")
-    parser.add_argument("--left-can", default="can0", help="Left OpenArm SocketCAN port.")
-    parser.add_argument("--right-can", default="can1", help="Right OpenArm SocketCAN port.")
-    parser.add_argument(
-        "--invert-left-gripper",
-        action="store_true",
-        help="Mirror left gripper sign & limits (required on dy3070 OpenArm 2.0).",
-    )
-    parser.add_argument(
-        "--arm-step-deg",
-        type=float,
-        default=2.0,
-        help="Degrees per keypress for arm joints J1..J7 (default: 2.0).",
-    )
-    parser.add_argument(
-        "--gripper-step-deg",
-        type=float,
-        default=5.0,
-        help="Degrees per keypress for grippers (default: 5.0).",
-    )
-    parser.add_argument(
-        "--max-relative-target",
-        type=float,
-        default=5.0,
-        help="Per-step arm safety cap in degrees passed to OpenArmFollower (default: 5.0).",
-    )
-    parser.add_argument(
-        "--soft-gains",
-        action="store_true",
-        help="Use softer dy3070 shoulder kp/kd (30/1.5) instead of upstream defaults (240/5.0).",
-    )
-    parser.add_argument(
         "--duration",
         type=float,
         default=None,
-        help="Optional finite run duration in seconds (useful for automated smoke tests).",
+        help="Optional finite run duration in seconds (for automated smoke tests).",
     )
     return parser
 
@@ -559,7 +658,11 @@ def _run_with_terminal_input(
 
             cmd_vel: tuple[float, float, float] | None = None
             if base_enabled:
-                cmd_vel = (0.0, 0.0, 0.0) if not base_writable else mapper.current_velocity(time.monotonic())
+                cmd_vel = (
+                    (0.0, 0.0, 0.0)
+                    if not base_writable
+                    else mapper.current_velocity(time.monotonic())
+                )
 
             obs = _step_robot(
                 robot=robot,
@@ -700,48 +803,25 @@ def _run_with_pynput_input(
 
 def _build_robot(
     *,
-    args: argparse.Namespace,
+    station: LoadedStationConfig,
     enable_arms: bool,
     enable_base: bool,
+    simulate: bool,
     arms_read_only: bool,
     base_cfg: WheeltecBaseConfig,
 ) -> Any:
-    kp = list(STATION_DY3070_POSITION_KP) if args.soft_gains else None
-    kd = list(STATION_DY3070_POSITION_KD) if args.soft_gains else None
-
-    left_kwargs: dict[str, Any] = {
-        "port": args.left_can,
-        "side": "left",
-        "use_can_fd": False,
-        "max_relative_target": args.max_relative_target,
-    }
-    right_kwargs: dict[str, Any] = {
-        "port": args.right_can,
-        "side": "right",
-        "use_can_fd": False,
-        "max_relative_target": args.max_relative_target,
-    }
-    if kp is not None and kd is not None:
-        left_kwargs["position_kp"] = kp
-        left_kwargs["position_kd"] = kd
-        right_kwargs["position_kp"] = list(kp)
-        right_kwargs["position_kd"] = list(kd)
-
-    left_cfg = OpenArmArmConfig(**left_kwargs)
-    right_cfg = OpenArmArmConfig(**right_kwargs)
-
     try:
-        from .config_openarm_wheeltec import OpenArmWheeltecConfig
-        from .openarm_wheeltec import OpenArmWheeltec
+        from lerobot_robot_openarm_wheeltec.config_openarm_wheeltec import OpenArmWheeltecConfig
+        from lerobot_robot_openarm_wheeltec.openarm_wheeltec import OpenArmWheeltec
     except ImportError:
         arms = (
             BiOpenArmAdapter(
-                left_cfg,
-                right_cfg,
-                robot_id=args.robot_id,
-                invert_left_gripper=args.invert_left_gripper,
+                station.left_arm_config,
+                station.right_arm_config,
+                robot_id=station.robot_id,
+                invert_left_gripper=station.invert_left_gripper,
                 read_only=arms_read_only,
-                simulate=args.simulate,
+                simulate=simulate,
             )
             if enable_arms
             else None
@@ -750,14 +830,14 @@ def _build_robot(
         return _StandaloneCombinedRobot(arms, base)
 
     robot_cfg = OpenArmWheeltecConfig(
-        id=args.robot_id,
+        id=station.robot_id,
         enable_arms=enable_arms,
         enable_base=enable_base,
         arms_read_only=arms_read_only,
-        simulate=args.simulate,
-        invert_left_gripper=args.invert_left_gripper,
-        left_arm_config=left_cfg,
-        right_arm_config=right_cfg,
+        simulate=simulate,
+        invert_left_gripper=station.invert_left_gripper,
+        left_arm_config=station.left_arm_config,
+        right_arm_config=station.right_arm_config,
         base_config=base_cfg,
     )
     return OpenArmWheeltec(robot_cfg)
@@ -767,85 +847,88 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    if args.linear_speed > args.max_linear:
-        parser.error(f"--linear-speed ({args.linear_speed}) exceeds --max-linear ({args.max_linear})")
-    if args.angular_speed > args.max_angular:
-        parser.error(
-            f"--angular-speed ({args.angular_speed}) exceeds --max-angular ({args.max_angular})"
-        )
+    station = load_station_config(args.config)
 
-    enable_base = not args.arms_only
-    enable_arms = args.with_arms or args.arms_only or args.arms_read_only
-    arms_read_only = args.read_only or args.arms_read_only
-    base_writable = enable_base and not args.read_only
-    arms_writable = enable_arms and not arms_read_only
+    enable_arms = station.enable_arms
+    enable_base = station.enable_base
+    if args.base_only:
+        enable_arms = False
+        enable_base = True
+    elif args.arms_only:
+        enable_arms = True
+        enable_base = False
 
-    base_cfg = WheeltecBaseConfig(
-        port=args.port,
-        baudrate=args.baudrate,
-        simulate=args.simulate,
-        read_only=args.read_only,
-        max_vx_ms=args.max_linear,
-        max_vy_ms=args.max_linear,
-        max_vz_rads=args.max_angular,
-        watchdog_timeout_s=args.watchdog_timeout,
-        include_status=True,
-        include_imu=args.detailed_obs,
-        include_odom=args.detailed_obs,
+    simulate = station.simulate or args.simulate
+    arms_read_only = station.arms_read_only or args.read_only or args.arms_read_only
+    base_read_only = station.base_config.read_only or args.read_only
+    detailed = args.detailed_obs or station.base_config.want_imu or station.base_config.want_odom
+
+    base_cfg = replace(
+        station.base_config,
+        simulate=simulate,
+        read_only=base_read_only,
+        include_status=True,  # Always display battery & enabled status in teleop HUD.
+        include_imu=station.base_config.want_imu or args.detailed_obs,
+        include_odom=station.base_config.want_odom or args.detailed_obs,
     )
 
+    base_writable = enable_base and not base_read_only
+    arms_writable = enable_arms and not arms_read_only
+
     mapper = KeyVelocityMapper(
-        linear_speed_ms=args.linear_speed,
-        angular_speed_rads=args.angular_speed,
-        key_hold_s=args.key_hold,
+        linear_speed_ms=station.teleop.linear_speed_ms,
+        angular_speed_rads=station.teleop.angular_speed_rads,
+        key_hold_s=station.teleop.key_hold_s,
     )
     arm_ctrl = (
         ArmKeyboardController(
-            joint_step_deg=args.arm_step_deg,
-            gripper_step_deg=args.gripper_step_deg,
+            joint_step_deg=station.teleop.arm_step_deg,
+            gripper_step_deg=station.teleop.gripper_step_deg,
+            left_limits=station.left_arm_config.resolved_joint_limits(),
+            right_limits=station.right_arm_config.resolved_joint_limits(),
         )
         if enable_arms
         else None
     )
     backend = _select_input_backend(args.input)
 
-    mode_parts = ["SIM" if args.simulate else "LIVE"]
+    mode_parts = ["SIM" if simulate else "LIVE"]
     if enable_base:
-        mode_parts.append("BASE-RO" if args.read_only else "BASE")
+        mode_parts.append("BASE-RO" if base_read_only else "BASE")
     if enable_arms:
         mode_parts.append("ARMS-RO" if arms_read_only else "ARMS")
     mode_label = "+".join(mode_parts)
 
     robot = _build_robot(
-        args=args,
+        station=station,
         enable_arms=enable_arms,
         enable_base=enable_base,
+        simulate=simulate,
         arms_read_only=arms_read_only,
         base_cfg=base_cfg,
     )
 
     print(
-        f"openarm-wheeltec keyboard teleop [{mode_label}] input={backend} "
-        f"base={'off' if not enable_base else ('<simulator>' if args.simulate else args.port)} "
-        f"arms={'off' if not enable_arms else f'{args.left_can}/{args.right_can}'}"
+        f"openarm-wheeltec keyboard teleop [{mode_label}] config={args.config} input={backend} "
+        f"base={'off' if not enable_base else ('<simulator>' if simulate else base_cfg.port)} "
+        f"arms={'off' if not enable_arms else f'{station.left_arm_config.port}/{station.right_arm_config.port}'}"
     )
     if enable_base:
         print(
-            f"Base limits: linear<={args.max_linear:.2f} m/s (100%={args.linear_speed:.2f}), "
-            f"angular<={args.max_angular:.2f} rad/s (100%={args.angular_speed:.2f}), "
-            f"watchdog={args.watchdog_timeout:.2f}s"
+            f"Base limits: max_vx={base_cfg.max_vx_ms:.2f}, max_vy={base_cfg.max_vy_ms:.2f} m/s "
+            f"(100%={station.teleop.linear_speed_ms:.2f}), max_vz={base_cfg.max_vz_rads:.2f} rad/s "
+            f"(100%={station.teleop.angular_speed_rads:.2f}), watchdog={base_cfg.watchdog_timeout_s:.2f}s"
         )
     if enable_arms:
         print(
-            f"Arm settings: step={args.arm_step_deg:.1f} deg, gripper_step={args.gripper_step_deg:.1f} deg, "
-            f"max_relative_target={args.max_relative_target:.1f} deg, "
-            f"invert_left_gripper={args.invert_left_gripper}, soft_gains={args.soft_gains}"
+            f"Arm settings: id={station.robot_id}, step={station.teleop.arm_step_deg:.1f} deg, "
+            f"gripper_step={station.teleop.gripper_step_deg:.1f} deg, "
+            f"invert_left_gripper={station.invert_left_gripper}"
         )
     print(HELP_BANNER)
 
     robot.connect(calibrate=False)
     try:
-        # Sync arm targets to current measured angles before sending any command (prevents jump).
         if arm_ctrl is not None:
             arm_ctrl.sync_from_observation(robot.get_observation())
 
@@ -854,12 +937,12 @@ def main(argv: list[str] | None = None) -> int:
             robot=robot,
             mapper=mapper,
             arm_ctrl=arm_ctrl,
-            hz=args.hz,
+            hz=station.teleop.hz,
             base_enabled=enable_base,
             base_writable=base_writable,
             arms_writable=arms_writable,
             mode_label=mode_label,
-            detailed=args.detailed_obs,
+            detailed=detailed,
             duration_s=args.duration,
         )
     except KeyboardInterrupt:

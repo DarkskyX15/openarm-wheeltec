@@ -18,25 +18,25 @@ LeRobot 0.7 robot plugin combining a bimanual OpenArm follower (`can0` left, `ca
 2. Keep the hardware **E-stop pressed / enable switch OFF** during power-on to skip the firmware's 10–12 s boot self-check (`0.2 m/s` forward motion).
 3. Strongly consider flashing C50C firmware with `SecurityLevel = 0` as a hardware-level backup watchdog before untethered floor driving.
 
-## Keyboard Teleoperation
+## Keyboard Teleoperation (External Test Script)
 
-After installing the package, run the bundled `openarm-wheeltec-teleop` CLI (defaults to base-only with conservative speed limits and a 250 ms deadman watchdog):
+The interactive keyboard test script lives outside the installable library at `scripts/keyboard_teleop.py` and **requires an explicit `--config <station.yaml>`** so hardware ports, limits, gains, and gripper sign conventions always come from a single station config file:
 
 ```bash
 # 1. Offline simulator smoke test (zero hardware)
-openarm-wheeltec-teleop --simulate
+python scripts/keyboard_teleop.py --config configs/station_dy3070.example.yaml --simulate
 
-# 2. Passive read-only check on hardware (keep E-stop pressed, zero TX bytes)
-openarm-wheeltec-teleop --read-only --detailed-obs
+# 2. Passive read-only base check on hardware (keep E-stop pressed, zero TX bytes)
+python scripts/keyboard_teleop.py --config configs/station_dy3070.example.yaml --base-only --read-only --detailed-obs
 
-# 3. Low-speed base bench test (elevate wheels first; release E-stop after 13 s boot window)
-openarm-wheeltec-teleop --linear-speed 0.10 --angular-speed 0.25
+# 3. Low-speed base-only bench test (elevate wheels first; release E-stop after 13 s boot window)
+python scripts/keyboard_teleop.py --config configs/station_dy3070.example.yaml --base-only
 
-# 4. Combined base + bimanual OpenArm keyboard test (syncs arm targets to current pose on startup)
-openarm-wheeltec-teleop --with-arms --invert-left-gripper --soft-gains --linear-speed 0.10 --angular-speed 0.25
+# 4. Bimanual OpenArm-only keyboard test (syncs arm targets to current pose on startup)
+python scripts/keyboard_teleop.py --config configs/station_dy3070.example.yaml --arms-only
 
-# 5. Bimanual OpenArm-only keyboard test (base disabled)
-openarm-wheeltec-teleop --arms-only --invert-left-gripper --soft-gains
+# 5. Combined base + bimanual OpenArm keyboard test
+python scripts/keyboard_teleop.py --config configs/station_dy3070.example.yaml
 ```
 
 ## Offline Validation
