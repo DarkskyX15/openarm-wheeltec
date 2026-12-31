@@ -1,0 +1,46 @@
+# Reference station configuration for host dy3070 (dual-arm OpenArm + WHEELTEC C50C 3-wheel omni).
+# Offline documentation / template only — do not run live motion without safety commissioning.
+
+robot:
+  type: openarm_wheeltec
+  id: my_bimanual_follower
+  enable_arms: true
+  enable_base: true
+  simulate: false
+
+  # On dy3070 (verified via ~/projects/API_openarm/cell.json and ~/qijing-openarm/arm_config.json):
+  #   left gripper raw angle:  +0.64 deg (closed) -> +45.93 deg (open 140 mm)
+  #   right gripper raw angle: -0.01 deg (closed) -> -45.91 deg (open 140 mm)
+  # Enabling invert_left_gripper normalizes left_gripper.pos to match right_gripper.pos (-65..0 deg).
+  invert_left_gripper: true
+
+  left_arm_config:
+    port: can0
+    side: left
+    can_interface: socketcan
+    use_can_fd: false
+    can_bitrate: 1000000
+
+  right_arm_config:
+    port: can1
+    side: right
+    can_interface: socketcan
+    use_can_fd: false
+    can_bitrate: 1000000
+
+  base_config:
+    port: /dev/serial/by-id/usb-WCH.CN_USB_Single_Serial_0002-if00
+    baudrate: 115200
+    read_only: false
+    max_vx_ms: 0.30
+    max_vy_ms: 0.30
+    max_vz_rads: 0.50
+    watchdog_timeout_s: 0.25
+    tx_rate_hz: 20.0
+    stale_telemetry_timeout_s: 0.35
+    # Minimal base observation by default: only x.vel, y.vel, theta.vel.
+    # Toggle include_detailed_obs (or individual flags) when IMU / battery / odom are needed.
+    include_detailed_obs: false
+    include_imu: false
+    include_status: false
+    include_odom: false

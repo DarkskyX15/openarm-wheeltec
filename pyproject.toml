@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lerobot_robot_openarm_wheeltec"
+version = "0.1.0.dev0"
+description = "LeRobot 0.7 plugin combining bimanual OpenArm follower arms with a WHEELTEC C50C 3-wheel omni chassis"
+requires-python = ">=3.11"
+readme = "README.md"
+dependencies = []
+
+[project.optional-dependencies]
+serial = ["pyserial>=3.5"]
+lerobot = ["lerobot>=0.7,<0.8", "pyserial>=3.5"]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+openarm-wheeltec-teleop = "lerobot_robot_openarm_wheeltec.keyboard_teleop:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["lerobot_robot_openarm_wheeltec*"]
+namespaces = false
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
