@@ -29,8 +29,14 @@ openarm-wheeltec-teleop --simulate
 # 2. 真机急停只读检查（0 字节下发）
 openarm-wheeltec-teleop --read-only --detailed-obs
 
-# 3. 架空低速遥控（先架空三轮，开机 13 秒后再松开急停）
+# 3. 架空低速底盘遥控（先架空三轮，开机 13 秒后再松开急停）
 openarm-wheeltec-teleop --linear-speed 0.10 --angular-speed 0.25
+
+# 4. 底盘 + 双臂联合键盘测试（启动时先同步当前关节角防跳变，默认单步 2°、max_relative_target=5°）
+openarm-wheeltec-teleop --with-arms --invert-left-gripper --soft-gains --linear-speed 0.10 --angular-speed 0.25
+
+# 5. 仅双臂键盘测试（不连底盘）
+openarm-wheeltec-teleop --arms-only --invert-left-gripper --soft-gains
 ```
 
 ## 离线测试

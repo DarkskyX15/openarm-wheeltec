@@ -29,8 +29,14 @@ openarm-wheeltec-teleop --simulate
 # 2. Passive read-only check on hardware (keep E-stop pressed, zero TX bytes)
 openarm-wheeltec-teleop --read-only --detailed-obs
 
-# 3. Low-speed bench test (elevate wheels first; release E-stop after 13 s boot window)
+# 3. Low-speed base bench test (elevate wheels first; release E-stop after 13 s boot window)
 openarm-wheeltec-teleop --linear-speed 0.10 --angular-speed 0.25
+
+# 4. Combined base + bimanual OpenArm keyboard test (syncs arm targets to current pose on startup)
+openarm-wheeltec-teleop --with-arms --invert-left-gripper --soft-gains --linear-speed 0.10 --angular-speed 0.25
+
+# 5. Bimanual OpenArm-only keyboard test (base disabled)
+openarm-wheeltec-teleop --arms-only --invert-left-gripper --soft-gains
 ```
 
 ## Offline Validation

@@ -1,15 +1,19 @@
-"""Safe keyboard teleoperation CLI for WHEELTEC C50C omni base (+ optional OpenArm).
+"""Safe keyboard teleoperation CLI for WHEELTEC C50C omni base and bimanual OpenArm.
 
 Design priorities:
-- Safe by default: controls ONLY the mobile base unless ``--arms-read-only`` is
-  explicitly passed; conservative speed defaults (0.15 m/s linear, 0.30 rad/s
-  angular); ``--read-only`` mode emits zero TX bytes; ``--simulate`` runs offline.
+- Safe by default: controls ONLY the mobile base unless ``--with-arms``,
+  ``--arms-only``, or ``--arms-read-only`` is explicitly passed; conservative
+  limits (0.15 m/s linear, 0.30 rad/s angular, 2.0 deg arm step, 5.0 deg
+  ``max_relative_target``); ``--read-only`` emits zero motion commands;
+  ``--simulate`` runs fully offline.
+- Sync-on-enable for arms: initializes arm targets from current measured joint
+  angles right after connect so enabling teleop never jumps to 0 deg.
 - Never relies on fragile key-release events over SSH: in terminal (``termios``)
-  mode, every keypress activates a short bounded deadman pulse (default 0.22 s)
+  mode, base motion keys activate a short bounded deadman pulse (default 0.22 s)
   that automatically decays back to ``(0, 0, 0)``. Desktop ``pynput`` mode is
   supported via ``--input=pynput`` (or ``--input=auto`` when ``DISPLAY`` is set).
-- Pressing ``Space`` immediately latches zero velocity and calls ``stop()``,
-  displaying the resulting ``StopReceipt`` confirmation evidence.
+- Pressing ``Space`` immediately stops the base (reporting ``StopReceipt``) and
+  re-syncs arm targets to current measured angles.
 """
 
 from __future__ import annotations
@@ -23,17 +27,36 @@ import threading
 import time
 import tty
 from dataclasses import dataclass
+from typing import Any
 
+from .arms import (
+    OPENARM_MOTOR_NAMES,
+    STATION_DY3070_POSITION_KD,
+    STATION_DY3070_POSITION_KP,
+    BiOpenArmAdapter,
+    OpenArmArmConfig,
+    default_joint_limits_for_side,
+)
 from .base import StopReceipt, WheeltecBaseConfig, WheeltecOmniBase
 from .protocol import DEFAULT_BAUDRATE
 
 HELP_BANNER = """\
-Controls:
+Base Controls:
   W / S   : forward / backward  (+/- x.vel)
   A / D   : strafe left / right (+/- y.vel)
   Q / E   : rotate CCW / CW     (+/- theta.vel)
-  [ / ]   : decrease / increase speed scale (20% .. 100%)
-  Space   : immediate STOP (zero velocity + stop confirmation)
+  [ / ]   : decrease / increase base speed scale (20% .. 100%)
+
+Bimanual Arm Controls (active with --with-arms or --arms-only):
+  L / R   : select LEFT / RIGHT arm (Tab also toggles arm)
+  1 .. 7  : select joint_1 .. joint_7 on active arm
+  8 / G   : select gripper on active arm
+  I / K   : active joint +step / -step (degrees)
+  O / U   : quick OPEN (-step) / CLOSE (+step) active arm gripper
+  H       : re-sync arm targets to current measured pose
+
+Global:
+  Space   : immediate STOP base + HOLD arms at current pose
   P / Esc : stop and quit (Ctrl+C also stops cleanly)
 """
 
@@ -87,7 +110,6 @@ class KeyVelocityMapper:
             return "scale"
         if k in ("w", "s", "a", "d", "q", "e"):
             self._stop_requested = False
-            # Pressing an opposite axis clears its opposite immediately for crisp reversal.
             opposites = {"w": "s", "s": "w", "a": "d", "d": "a", "q": "e", "e": "q"}
             self._active_pulses.pop(opposites[k], None)
             self._active_pulses[k] = now_s + self.key_hold_s
@@ -137,12 +159,146 @@ class KeyVelocityMapper:
         return (vx_dir * lin, vy_dir * lin, vz_dir * ang)
 
 
+class ArmKeyboardController:
+    """Incremental joint-space keyboard controller for bimanual OpenArm follower arms.
+
+    Maintains canonical target positions (degrees) initialized from measured
+    observations (sync-on-enable) and clamped to per-side canonical joint limits.
+    """
+
+    def __init__(
+        self,
+        *,
+        joint_step_deg: float = 2.0,
+        gripper_step_deg: float = 5.0,
+        left_limits: dict[str, tuple[float, float]] | None = None,
+        right_limits: dict[str, tuple[float, float]] | None = None,
+    ) -> None:
+        if joint_step_deg <= 0.0 or gripper_step_deg <= 0.0:
+            raise ValueError("joint_step_deg and gripper_step_deg must be strictly positive")
+        self.joint_step_deg = float(joint_step_deg)
+        self.gripper_step_deg = float(gripper_step_deg)
+        self.limits: dict[str, dict[str, tuple[float, float]]] = {
+            "left": dict(left_limits or default_joint_limits_for_side("left")),
+            "right": dict(right_limits or default_joint_limits_for_side("right")),
+        }
+        self.active_side: str = "left"
+        self.active_motor: str = "joint_1"
+        self.targets: dict[str, float] = {
+            f"{side}_{motor}.pos": 0.0
+            for side in ("left", "right")
+            for motor in OPENARM_MOTOR_NAMES
+        }
+
+    def sync_from_observation(self, obs: dict[str, Any]) -> None:
+        """Snap all arm targets to the latest measured joint positions."""
+        for key in list(self.targets):
+            if key in obs:
+                self.targets[key] = float(obs[key])
+
+    @property
+    def active_key(self) -> str:
+        return f"{self.active_side}_{self.active_motor}.pos"
+
+    def _nudge(self, side: str, motor: str, delta_deg: float) -> float:
+        key = f"{side}_{motor}.pos"
+        low, high = self.limits[side][motor]
+        updated = max(low, min(high, self.targets[key] + delta_deg))
+        self.targets[key] = updated
+        return updated
+
+    def handle_key(self, key: str) -> str | None:
+        """Handle an arm selection or nudge key. Returns event label or ``None``."""
+        k = key.lower()
+        if k == "l":
+            self.active_side = "left"
+            return "arm_select"
+        if k == "r":
+            self.active_side = "right"
+            return "arm_select"
+        if k in ("\t", "tab"):
+            self.active_side = "right" if self.active_side == "left" else "left"
+            return "arm_select"
+        if k in ("1", "2", "3", "4", "5", "6", "7"):
+            self.active_motor = f"joint_{k}"
+            return "arm_select"
+        if k in ("8", "g"):
+            self.active_motor = "gripper"
+            return "arm_select"
+        if k == "i":
+            step = self.gripper_step_deg if self.active_motor == "gripper" else self.joint_step_deg
+            self._nudge(self.active_side, self.active_motor, +step)
+            return "arm_move"
+        if k == "k":
+            step = self.gripper_step_deg if self.active_motor == "gripper" else self.joint_step_deg
+            self._nudge(self.active_side, self.active_motor, -step)
+            return "arm_move"
+        if k == "o":
+            # Canonical OpenArm gripper convention: negative opens (-65..0 deg).
+            self._nudge(self.active_side, "gripper", -self.gripper_step_deg)
+            return "arm_move"
+        if k == "u":
+            self._nudge(self.active_side, "gripper", +self.gripper_step_deg)
+            return "arm_move"
+        if k == "h":
+            return "arm_resync"
+        return None
+
+    def current_action(self) -> dict[str, float]:
+        return dict(self.targets)
+
+
+class _StandaloneCombinedRobot:
+    """Fallback combined holder when upstream ``lerobot`` is not installed locally."""
+
+    def __init__(self, arms: BiOpenArmAdapter | None, base: WheeltecOmniBase | None) -> None:
+        self.arms = arms
+        self.base = base
+
+    def connect(self, calibrate: bool = True) -> None:
+        if self.base is not None:
+            self.base.connect()
+        try:
+            if self.arms is not None:
+                self.arms.connect(calibrate=calibrate)
+        except Exception:
+            if self.base is not None and self.base.is_connected:
+                self.base.disconnect()
+            raise
+
+    def get_observation(self) -> dict[str, Any]:
+        obs: dict[str, Any] = {}
+        if self.arms is not None:
+            obs.update(self.arms.get_observation())
+        if self.base is not None:
+            obs.update(self.base.get_observation())
+        return obs
+
+    def send_action(self, action: dict[str, Any]) -> dict[str, Any]:
+        sent: dict[str, Any] = {}
+        if self.arms is not None:
+            arm_act = {k: v for k, v in action.items() if k.startswith(("left_", "right_"))}
+            if arm_act:
+                sent.update(self.arms.send_action(arm_act))
+        if self.base is not None and all(k in action for k in ("x.vel", "y.vel", "theta.vel")):
+            sent.update(self.base.send_velocity(action["x.vel"], action["y.vel"], action["theta.vel"]))
+        return sent
+
+    def stop_base(self, timeout_s: float = 1.0) -> StopReceipt | None:
+        return None if self.base is None else self.base.stop(timeout_s=timeout_s)
+
+    def disconnect(self) -> None:
+        if self.base is not None and self.base.is_connected:
+            self.base.disconnect()
+        if self.arms is not None and self.arms.is_connected:
+            self.arms.disconnect()
+
+
 def _select_input_backend(requested: str) -> str:
     if requested == "terminal":
         return "terminal"
     if requested == "pynput":
         return "pynput"
-    # Auto: prefer pynput only when a local display is available and pynput imports cleanly.
     if os.environ.get("DISPLAY"):
         try:
             import pynput  # type: ignore[import-not-found]  # noqa: F401
@@ -155,7 +311,7 @@ def _select_input_backend(requested: str) -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="openarm-wheeltec-teleop",
-        description="Safe keyboard teleoperation for WHEELTEC C50C omni chassis (+ optional OpenArm).",
+        description="Safe keyboard teleoperation for WHEELTEC C50C omni chassis and bimanual OpenArm.",
     )
     parser.add_argument(
         "--port",
@@ -166,12 +322,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--simulate",
         action="store_true",
-        help="Run against offline FakeWheeltecC50C firmware simulator (no hardware).",
+        help="Run against offline simulators (FakeWheeltecC50C + SimulatedOpenArmFollower).",
     )
     parser.add_argument(
         "--read-only",
         action="store_true",
-        help="Passive telemetry viewer only (writes zero bytes to serial).",
+        help="Passive telemetry viewer only (zero motion commands to base or arms).",
     )
     parser.add_argument(
         "--linear-speed",
@@ -207,7 +363,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--key-hold",
         type=float,
         default=0.22,
-        help="Terminal pulse hold duration per keypress in seconds (default: 0.22).",
+        help="Terminal pulse hold duration per base keypress in seconds (default: 0.22).",
     )
     parser.add_argument(
         "--hz",
@@ -224,19 +380,56 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--detailed-obs",
         action="store_true",
-        help="Include IMU and host-integrated odometry in status output.",
+        help="Include IMU and host-integrated odometry in base status output.",
     )
-    parser.add_argument(
+
+    arm_mode = parser.add_mutually_exclusive_group()
+    arm_mode.add_argument(
+        "--with-arms",
+        action="store_true",
+        help="Enable BOTH mobile base and writable bimanual OpenArm keyboard control.",
+    )
+    arm_mode.add_argument(
+        "--arms-only",
+        action="store_true",
+        help="Disable mobile base and test ONLY bimanual OpenArm keyboard control.",
+    )
+    arm_mode.add_argument(
         "--arms-read-only",
         action="store_true",
-        help="Also connect bimanual OpenArm arms in read-only observation mode via OpenArmWheeltec.",
+        help="Connect bimanual OpenArm arms in read-only observation mode alongside the base.",
     )
+
+    parser.add_argument("--robot-id", default="my_bimanual_follower", help="LeRobot calibration ID.")
     parser.add_argument("--left-can", default="can0", help="Left OpenArm SocketCAN port.")
     parser.add_argument("--right-can", default="can1", help="Right OpenArm SocketCAN port.")
     parser.add_argument(
         "--invert-left-gripper",
         action="store_true",
         help="Mirror left gripper sign & limits (required on dy3070 OpenArm 2.0).",
+    )
+    parser.add_argument(
+        "--arm-step-deg",
+        type=float,
+        default=2.0,
+        help="Degrees per keypress for arm joints J1..J7 (default: 2.0).",
+    )
+    parser.add_argument(
+        "--gripper-step-deg",
+        type=float,
+        default=5.0,
+        help="Degrees per keypress for grippers (default: 5.0).",
+    )
+    parser.add_argument(
+        "--max-relative-target",
+        type=float,
+        default=5.0,
+        help="Per-step arm safety cap in degrees passed to OpenArmFollower (default: 5.0).",
+    )
+    parser.add_argument(
+        "--soft-gains",
+        action="store_true",
+        help="Use softer dy3070 shoulder kp/kd (30/1.5) instead of upstream defaults (240/5.0).",
     )
     parser.add_argument(
         "--duration",
@@ -250,37 +443,73 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def _format_hud(
     *,
     mode_label: str,
-    cmd_vel: tuple[float, float, float],
-    obs: dict[str, float],
+    cmd_vel: tuple[float, float, float] | None,
+    obs: dict[str, Any],
     scale: float,
     detailed: bool,
+    arm_ctrl: ArmKeyboardController | None,
 ) -> str:
-    enabled = obs.get("base.enabled", 0.0) >= 0.5
-    volt = obs.get("battery.volt", 0.0)
-    base_part = (
-        f"[{mode_label}] scale={int(round(scale * 100)):3d}% "
-        f"cmd=({cmd_vel[0]:+.2f},{cmd_vel[1]:+.2f},{cmd_vel[2]:+.2f}) "
-        f"meas=({obs['x.vel']:+.2f},{obs['y.vel']:+.2f},{obs['theta.vel']:+.2f}) "
-        f"en={'ON ' if enabled else 'OFF'} V={volt:5.2f}V"
-    )
-    if detailed and "x.pos" in obs and "imu.az" in obs:
-        base_part += (
-            f" odom=({obs['x.pos']:+.2f},{obs['y.pos']:+.2f},{obs['theta.pos']:+.2f})"
-            f" az={obs['imu.az']:+.2f}"
+    parts = [f"[{mode_label}]"]
+    if cmd_vel is not None and "x.vel" in obs:
+        enabled = obs.get("base.enabled", 0.0) >= 0.5
+        volt = obs.get("battery.volt", 0.0)
+        parts.append(
+            f"scl={int(round(scale * 100)):3d}% "
+            f"cmd=({cmd_vel[0]:+.2f},{cmd_vel[1]:+.2f},{cmd_vel[2]:+.2f}) "
+            f"meas=({obs['x.vel']:+.2f},{obs['y.vel']:+.2f},{obs['theta.vel']:+.2f}) "
+            f"en={'ON' if enabled else 'OFF'} {volt:5.2f}V"
         )
-    return base_part
+        if detailed and "x.pos" in obs and "imu.az" in obs:
+            parts.append(
+                f"odom=({obs['x.pos']:+.2f},{obs['y.pos']:+.2f},{obs['theta.pos']:+.2f}) "
+                f"az={obs['imu.az']:+.2f}"
+            )
+    if arm_ctrl is not None:
+        key = arm_ctrl.active_key
+        tgt = arm_ctrl.targets[key]
+        meas = float(obs.get(key, 0.0))
+        lg = float(obs.get("left_gripper.pos", 0.0))
+        rg = float(obs.get("right_gripper.pos", 0.0))
+        side_tag = "L" if arm_ctrl.active_side == "left" else "R"
+        parts.append(
+            f"arm={side_tag}:{arm_ctrl.active_motor} tgt={tgt:+5.1f} meas={meas:+5.1f} "
+            f"grip=({lg:+5.1f},{rg:+5.1f})"
+        )
+    return " | ".join(parts)
+
+
+def _step_robot(
+    *,
+    robot: Any,
+    base_writable: bool,
+    arms_writable: bool,
+    cmd_vel: tuple[float, float, float] | None,
+    arm_ctrl: ArmKeyboardController | None,
+) -> dict[str, Any]:
+    action: dict[str, float] = {}
+    if base_writable and cmd_vel is not None:
+        action["x.vel"] = cmd_vel[0]
+        action["y.vel"] = cmd_vel[1]
+        action["theta.vel"] = cmd_vel[2]
+    if arms_writable and arm_ctrl is not None:
+        action.update(arm_ctrl.current_action())
+    if action:
+        robot.send_action(action)
+    return robot.get_observation()
 
 
 def _run_with_terminal_input(
     *,
-    base: WheeltecOmniBase,
+    robot: Any,
     mapper: KeyVelocityMapper,
+    arm_ctrl: ArmKeyboardController | None,
     hz: float,
-    read_only: bool,
+    base_enabled: bool,
+    base_writable: bool,
+    arms_writable: bool,
     mode_label: str,
     detailed: bool,
     duration_s: float | None,
-    read_obs_fn,
 ) -> None:
     period_s = 1.0 / hz
     is_tty = sys.stdin.isatty()
@@ -297,6 +526,7 @@ def _run_with_terminal_input(
                 break
 
             action_event: str | None = None
+            resync_arms = False
             if is_tty:
                 while select.select([fd], [], [], 0.0)[0]:
                     ch = os.read(fd, 1).decode("utf-8", errors="ignore")
@@ -306,30 +536,47 @@ def _run_with_terminal_input(
                     if ev in ("quit", "stop"):
                         action_event = ev
                         break
+                    if ev is None and arm_ctrl is not None:
+                        arm_ev = arm_ctrl.handle_key(ch)
+                        if arm_ev == "arm_resync":
+                            resync_arms = True
 
             if action_event == "quit":
                 break
-            if action_event == "stop" and not read_only:
-                receipt: StopReceipt = base.stop(timeout_s=0.6)
-                sys.stdout.write(
-                    f"\r\n[STOP] confirmed={receipt.stop_confirmed} reason={receipt.reason} "
-                    f"flag_stop={receipt.flag_stop}\r\n"
-                )
-                sys.stdout.flush()
+            if action_event == "stop":
+                if base_writable:
+                    receipt = robot.stop_base(timeout_s=0.6)
+                    if receipt is not None:
+                        sys.stdout.write(
+                            f"\r\n[STOP] confirmed={receipt.stop_confirmed} reason={receipt.reason} "
+                            f"flag_stop={receipt.flag_stop}\r\n"
+                        )
+                        sys.stdout.flush()
+                resync_arms = True
 
-            cmd_vel = (0.0, 0.0, 0.0) if read_only else mapper.current_velocity(time.monotonic())
-            if not read_only:
-                base.send_velocity(*cmd_vel)
+            if resync_arms and arm_ctrl is not None:
+                arm_ctrl.sync_from_observation(robot.get_observation())
 
-            obs = read_obs_fn()
+            cmd_vel: tuple[float, float, float] | None = None
+            if base_enabled:
+                cmd_vel = (0.0, 0.0, 0.0) if not base_writable else mapper.current_velocity(time.monotonic())
+
+            obs = _step_robot(
+                robot=robot,
+                base_writable=base_writable,
+                arms_writable=arms_writable,
+                cmd_vel=cmd_vel,
+                arm_ctrl=arm_ctrl,
+            )
             line = _format_hud(
                 mode_label=mode_label,
                 cmd_vel=cmd_vel,
                 obs=obs,
                 scale=mapper.speed_scale,
                 detailed=detailed,
+                arm_ctrl=arm_ctrl,
             )
-            sys.stdout.write(f"\r{line:<115}")
+            sys.stdout.write(f"\r{line:<135}")
             sys.stdout.flush()
             time.sleep(period_s)
     finally:
@@ -341,35 +588,44 @@ def _run_with_terminal_input(
 
 def _run_with_pynput_input(
     *,
-    base: WheeltecOmniBase,
+    robot: Any,
     mapper: KeyVelocityMapper,
+    arm_ctrl: ArmKeyboardController | None,
     hz: float,
-    read_only: bool,
+    base_enabled: bool,
+    base_writable: bool,
+    arms_writable: bool,
     mode_label: str,
     detailed: bool,
     duration_s: float | None,
-    read_obs_fn,
 ) -> None:
     from pynput import keyboard  # type: ignore[import-not-found]
 
     quit_event = threading.Event()
     stop_event = threading.Event()
+    resync_event = threading.Event()
     lock = threading.Lock()
 
-    def _key_name(key) -> str:
+    def _key_name(key: Any) -> str:
         if key == keyboard.Key.space:
             return " "
         if key == keyboard.Key.esc:
             return "esc"
+        if key == keyboard.Key.tab:
+            return "tab"
         char = getattr(key, "char", None)
         return char if isinstance(char, str) else ""
 
-    def on_press(key) -> bool | None:
+    def on_press(key: Any) -> bool | None:
         name = _key_name(key)
         if not name:
             return None
         with lock:
             ev = mapper.on_key_down(name)
+            if ev is None and arm_ctrl is not None:
+                arm_ev = arm_ctrl.handle_key(name)
+                if arm_ev == "arm_resync":
+                    resync_event.set()
         if ev == "quit":
             quit_event.set()
             return False
@@ -377,7 +633,7 @@ def _run_with_pynput_input(
             stop_event.set()
         return None
 
-    def on_release(key) -> None:
+    def on_release(key: Any) -> None:
         name = _key_name(key)
         if name:
             with lock:
@@ -392,36 +648,119 @@ def _run_with_pynput_input(
             now = time.monotonic()
             if duration_s is not None and (now - t_start) >= duration_s:
                 break
-            if stop_event.is_set() and not read_only:
+            if stop_event.is_set():
                 stop_event.clear()
-                receipt = base.stop(timeout_s=0.6)
-                sys.stdout.write(
-                    f"\r\n[STOP] confirmed={receipt.stop_confirmed} reason={receipt.reason} "
-                    f"flag_stop={receipt.flag_stop}\r\n"
-                )
-                sys.stdout.flush()
+                if base_writable:
+                    receipt = robot.stop_base(timeout_s=0.6)
+                    if receipt is not None:
+                        sys.stdout.write(
+                            f"\r\n[STOP] confirmed={receipt.stop_confirmed} reason={receipt.reason} "
+                            f"flag_stop={receipt.flag_stop}\r\n"
+                        )
+                        sys.stdout.flush()
+                resync_event.set()
+
+            if resync_event.is_set() and arm_ctrl is not None:
+                resync_event.clear()
+                obs_sync = robot.get_observation()
+                with lock:
+                    arm_ctrl.sync_from_observation(obs_sync)
 
             with lock:
-                cmd_vel = (0.0, 0.0, 0.0) if read_only else mapper.current_velocity(now)
+                cmd_vel = (
+                    None
+                    if not base_enabled
+                    else ((0.0, 0.0, 0.0) if not base_writable else mapper.current_velocity(now))
+                )
                 scale = mapper.speed_scale
-            if not read_only:
-                base.send_velocity(*cmd_vel)
 
-            obs = read_obs_fn()
+            obs = _step_robot(
+                robot=robot,
+                base_writable=base_writable,
+                arms_writable=arms_writable,
+                cmd_vel=cmd_vel,
+                arm_ctrl=arm_ctrl,
+            )
             line = _format_hud(
                 mode_label=mode_label,
                 cmd_vel=cmd_vel,
                 obs=obs,
                 scale=scale,
                 detailed=detailed,
+                arm_ctrl=arm_ctrl,
             )
-            sys.stdout.write(f"\r{line:<115}")
+            sys.stdout.write(f"\r{line:<135}")
             sys.stdout.flush()
             time.sleep(period_s)
     finally:
         listener.stop()
         sys.stdout.write("\r\n")
         sys.stdout.flush()
+
+
+def _build_robot(
+    *,
+    args: argparse.Namespace,
+    enable_arms: bool,
+    enable_base: bool,
+    arms_read_only: bool,
+    base_cfg: WheeltecBaseConfig,
+) -> Any:
+    kp = list(STATION_DY3070_POSITION_KP) if args.soft_gains else None
+    kd = list(STATION_DY3070_POSITION_KD) if args.soft_gains else None
+
+    left_kwargs: dict[str, Any] = {
+        "port": args.left_can,
+        "side": "left",
+        "use_can_fd": False,
+        "max_relative_target": args.max_relative_target,
+    }
+    right_kwargs: dict[str, Any] = {
+        "port": args.right_can,
+        "side": "right",
+        "use_can_fd": False,
+        "max_relative_target": args.max_relative_target,
+    }
+    if kp is not None and kd is not None:
+        left_kwargs["position_kp"] = kp
+        left_kwargs["position_kd"] = kd
+        right_kwargs["position_kp"] = list(kp)
+        right_kwargs["position_kd"] = list(kd)
+
+    left_cfg = OpenArmArmConfig(**left_kwargs)
+    right_cfg = OpenArmArmConfig(**right_kwargs)
+
+    try:
+        from .config_openarm_wheeltec import OpenArmWheeltecConfig
+        from .openarm_wheeltec import OpenArmWheeltec
+    except ImportError:
+        arms = (
+            BiOpenArmAdapter(
+                left_cfg,
+                right_cfg,
+                robot_id=args.robot_id,
+                invert_left_gripper=args.invert_left_gripper,
+                read_only=arms_read_only,
+                simulate=args.simulate,
+            )
+            if enable_arms
+            else None
+        )
+        base = WheeltecOmniBase(base_cfg) if enable_base else None
+        return _StandaloneCombinedRobot(arms, base)
+
+    robot_cfg = OpenArmWheeltecConfig(
+        id=args.robot_id,
+        enable_arms=enable_arms,
+        enable_base=enable_base,
+        arms_read_only=arms_read_only,
+        simulate=args.simulate,
+        invert_left_gripper=args.invert_left_gripper,
+        left_arm_config=left_cfg,
+        right_arm_config=right_cfg,
+        base_config=base_cfg,
+    )
+    return OpenArmWheeltec(robot_cfg)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -435,6 +774,12 @@ def main(argv: list[str] | None = None) -> int:
             f"--angular-speed ({args.angular_speed}) exceeds --max-angular ({args.max_angular})"
         )
 
+    enable_base = not args.arms_only
+    enable_arms = args.with_arms or args.arms_only or args.arms_read_only
+    arms_read_only = args.read_only or args.arms_read_only
+    base_writable = enable_base and not args.read_only
+    arms_writable = enable_arms and not arms_read_only
+
     base_cfg = WheeltecBaseConfig(
         port=args.port,
         baudrate=args.baudrate,
@@ -444,7 +789,7 @@ def main(argv: list[str] | None = None) -> int:
         max_vy_ms=args.max_linear,
         max_vz_rads=args.max_angular,
         watchdog_timeout_s=args.watchdog_timeout,
-        include_status=True,  # Always show battery.volt & base.enabled in teleop HUD.
+        include_status=True,
         include_imu=args.detailed_obs,
         include_odom=args.detailed_obs,
     )
@@ -454,75 +799,74 @@ def main(argv: list[str] | None = None) -> int:
         angular_speed_rads=args.angular_speed,
         key_hold_s=args.key_hold,
     )
+    arm_ctrl = (
+        ArmKeyboardController(
+            joint_step_deg=args.arm_step_deg,
+            gripper_step_deg=args.gripper_step_deg,
+        )
+        if enable_arms
+        else None
+    )
     backend = _select_input_backend(args.input)
 
     mode_parts = ["SIM" if args.simulate else "LIVE"]
-    if args.read_only:
-        mode_parts.append("RO")
-    if args.arms_read_only:
-        mode_parts.append("ARMS-RO")
-    mode_label = "/".join(mode_parts)
+    if enable_base:
+        mode_parts.append("BASE-RO" if args.read_only else "BASE")
+    if enable_arms:
+        mode_parts.append("ARMS-RO" if arms_read_only else "ARMS")
+    mode_label = "+".join(mode_parts)
 
-    robot = None
-    if args.arms_read_only:
-        from .arms import OpenArmArmConfig
-        from .config_openarm_wheeltec import OpenArmWheeltecConfig
-        from .openarm_wheeltec import OpenArmWheeltec
-
-        robot_cfg = OpenArmWheeltecConfig(
-            enable_arms=True,
-            enable_base=True,
-            arms_read_only=True,
-            simulate=args.simulate,
-            invert_left_gripper=args.invert_left_gripper,
-            left_arm_config=OpenArmArmConfig(port=args.left_can, side="left", use_can_fd=False),
-            right_arm_config=OpenArmArmConfig(port=args.right_can, side="right", use_can_fd=False),
-            base_config=base_cfg,
-        )
-        robot = OpenArmWheeltec(robot_cfg)
-        assert robot.base is not None
-        base = robot.base
-        read_obs_fn = robot.get_observation
-    else:
-        base = WheeltecOmniBase(base_cfg)
-        read_obs_fn = base.get_observation
+    robot = _build_robot(
+        args=args,
+        enable_arms=enable_arms,
+        enable_base=enable_base,
+        arms_read_only=arms_read_only,
+        base_cfg=base_cfg,
+    )
 
     print(
         f"openarm-wheeltec keyboard teleop [{mode_label}] input={backend} "
-        f"port={'<simulator>' if args.simulate else args.port}"
+        f"base={'off' if not enable_base else ('<simulator>' if args.simulate else args.port)} "
+        f"arms={'off' if not enable_arms else f'{args.left_can}/{args.right_can}'}"
     )
-    print(
-        f"Limits: linear<={args.max_linear:.2f} m/s (100%={args.linear_speed:.2f}), "
-        f"angular<={args.max_angular:.2f} rad/s (100%={args.angular_speed:.2f}), "
-        f"watchdog={args.watchdog_timeout:.2f}s"
-    )
+    if enable_base:
+        print(
+            f"Base limits: linear<={args.max_linear:.2f} m/s (100%={args.linear_speed:.2f}), "
+            f"angular<={args.max_angular:.2f} rad/s (100%={args.angular_speed:.2f}), "
+            f"watchdog={args.watchdog_timeout:.2f}s"
+        )
+    if enable_arms:
+        print(
+            f"Arm settings: step={args.arm_step_deg:.1f} deg, gripper_step={args.gripper_step_deg:.1f} deg, "
+            f"max_relative_target={args.max_relative_target:.1f} deg, "
+            f"invert_left_gripper={args.invert_left_gripper}, soft_gains={args.soft_gains}"
+        )
     print(HELP_BANNER)
 
-    if robot is not None:
-        robot.connect(calibrate=False)
-    else:
-        base.connect()
-
+    robot.connect(calibrate=False)
     try:
+        # Sync arm targets to current measured angles before sending any command (prevents jump).
+        if arm_ctrl is not None:
+            arm_ctrl.sync_from_observation(robot.get_observation())
+
         runner = _run_with_pynput_input if backend == "pynput" else _run_with_terminal_input
         runner(
-            base=base,
+            robot=robot,
             mapper=mapper,
+            arm_ctrl=arm_ctrl,
             hz=args.hz,
-            read_only=args.read_only,
+            base_enabled=enable_base,
+            base_writable=base_writable,
+            arms_writable=arms_writable,
             mode_label=mode_label,
             detailed=args.detailed_obs,
             duration_s=args.duration,
-            read_obs_fn=read_obs_fn,
         )
     except KeyboardInterrupt:
         pass
     finally:
-        if robot is not None:
-            receipt = robot.stop_base(timeout_s=0.8) if not args.read_only else None
-            robot.disconnect()
-        else:
-            receipt = base.disconnect()
+        receipt = robot.stop_base(timeout_s=0.8) if base_writable else None
+        robot.disconnect()
         if receipt is not None:
             print(
                 f"Disconnected. Final stop_confirmed={receipt.stop_confirmed} "
